@@ -12,6 +12,8 @@ once (a CDN, a load balancer that accepts any Host header, the origin IP, a forg
 Locking down one security group doesn't close the others, so a mitigation has to sit at a layer every path passes
 through. `map_exposure` exists to make all of those paths visible up front.
 
+Docs: [Architecture](docs/ARCHITECTURE.md) (components, data flow, guardrails) · [Operations](docs/OPERATIONS.md) (weekly pipeline, failures, cost, credential rotation)
+
 ## How it fits together
 
 ```
