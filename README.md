@@ -39,9 +39,9 @@ Docs: [Architecture](docs/ARCHITECTURE.md) (components, data flow, guardrails) �
 | Mitigation config, upgrade PR text, notice draft, tests | ✅ drafted as artifacts | |
 | Applying config to prod, forced upgrades, mass email, SG / key changes | | ✅ approve in `review`, then apply |
 
-## The five tools
+## The tools
 
-All five are read-only, idempotent, and return fixed schemas (`security_agent/models.py`). Failures are explicit:
+All tools are read-only, idempotent, and return fixed schemas (`security_agent/models.py`). Failures are explicit:
 every error starts with a code (`NOT_FOUND`, `PERMISSION_DENIED`, `TIMEOUT`, `RATE_LIMITED`, `NOT_CONFIGURED`,
 `INVALID_INPUT`, `UPSTREAM_ERROR`), and an empty list always means "checked, nothing there".
 
@@ -52,6 +52,7 @@ every error starts with a code (`NOT_FOUND`, `PERMISSION_DENIED`, `TIMEOUT`, `RA
 | `map_exposure` | `target`: `i-<id>`, `alb:<name>`, or `account` | `{path_or_host, type, port, internet_reachable, detail}` |
 | `query_logs` | `source` (log group or `docker:<name>`), `time_range`, `pattern` (regex), `limit` | `{timestamp, source, message}` + `truncated` |
 | `query_cloudtrail` | `time_range`, `filters {actor, event_name, resource}`, `limit` | `{time, actor, action, resource, source_ip, result}` + `truncated` |
+| `inspect_host` (opt-in) | `instance_id` (from the operator's list), `check` (`packages`, `listening_ports`, `processes`, `recent_web_files`, `cron`), `web_root?`, `days?`, `name_filter?` | `{status, exit_code, lines, truncated, command_id}` |
 
 Notes:
 
@@ -66,6 +67,11 @@ Notes:
   is told to page until `next_cursor` is null. A cursor is tied to the inventory and filters it came from, so a
   changed lockfile mid-run is an error, not a skipped page. In the agent loop, any tool result over the size cap is
   refused with `RESULT_TOO_LARGE` instead of being truncated.
+- **Host inspection runs fixed checks only.** `inspect_host` is the one tool that executes on a server: it calls SSM
+  Run Command with a shipped document (`deploy/ssm/host-inspect.yaml`) whose five checks are read-only and whose
+  parameters SSM validates against enums and patterns. The model never writes a command. It is off unless
+  instances are passed with `--inspect-host`, and IAM only allows that one document on instances tagged
+  `SecurityAgentInspect=true`. See [Architecture](docs/ARCHITECTURE.md#host-inspection) for the residual risk.
 - **Local paths are allowlisted.** The model chooses the `scope` argument, so `list_inventory` only reads paths
   under the roots the operator gave (`--scope`, or `SECURITY_AGENT_ALLOWED_PATHS`; default: the current directory).
   Anything else, including `..` and symlink escapes, returns `PERMISSION_DENIED`.
@@ -87,6 +93,8 @@ ant auth login   # or set ANTHROPIC_API_KEY
 ```
 
 AWS: use a dedicated read-only role. `iam/security-agent-readonly.json` lists the only actions the tools call.
+Host inspection additionally needs `iam/security-agent-host-inspect.json`, the SSM document from
+`deploy/ssm/host-inspect.yaml`, and the `SecurityAgentInspect=true` tag on each instance.
 
 | Variable | Purpose |
 | --- | --- |
@@ -96,6 +104,8 @@ AWS: use a dedicated read-only role. `iam/security-agent-readonly.json` lists th
 | `CLOUDFLARE_API_TOKEN` | Optional: include proxied Cloudflare records in `map_exposure` (Zone:Read, DNS:Read) |
 | `SECURITY_AGENT_SCOPE` | Default inventory scope, comma-separated |
 | `SECURITY_AGENT_ALLOWED_PATHS` | Local roots `list_inventory` may read (set automatically from `--scope`) |
+| `SECURITY_AGENT_INSPECT_INSTANCES`, `SECURITY_AGENT_WEB_ROOTS` | Hosts `inspect_host` may target and web roots it may search (set from `--inspect-host` / `--web-root`) |
+| `SECURITY_AGENT_SSM_DOCUMENT` | SSM document name (default `SecurityAgent-HostInspect`) |
 | `SECURITY_AGENT_KEEP_IPS=1` | Turn off IP / ALB DNS pseudonymisation (logs, CloudTrail, exposure) |
 
 `security-agent scan` starts the MCP server with only the variables its tools need (`AWS_*`, `GITHUB_TOKEN`,
@@ -109,6 +119,7 @@ security-agent scan \
   --scope ./my-app --scope ./security-inventory.yaml \
   --target i-0abc123 \
   --log-source /web/apache --log-source docker:web \
+  --inspect-host i-0abc123 --web-root /var/www \
   --since -7d --max-cost 5 \
   --notes "Seeing multipart POSTs to unexpected .php paths"
 
@@ -159,6 +170,9 @@ trusts jobs running in that environment. You can add required reviewers there if
       `security-agent-weekly-scan` with the read-only policy from `iam/` plus `s3:PutObject` on `<bucket>/<prefix>/*`
       only, and a bucket with public access blocked, SSE, versioning, TLS-only and encrypted-upload-only policies,
       and 180-day expiry.
+- [ ] Optional, host inspection: set `enable_host_inspection = true` (creates the SSM document and lets the role run
+      it), tag each instance to inspect with `SecurityAgentInspect=true`, make sure it is SSM-managed (SSM agent +
+      instance profile with `AmazonSSMManagedInstanceCore`), then list it in `INSPECT_INSTANCES`.
 
 **Environment variables** (Settings → Environments → security-scan → Variables):
 
@@ -170,6 +184,8 @@ trusts jobs running in that environment. You can add required reviewers there if
 | `SCAN_REPOS` | yes, unless the manifest secret is set | `my-org/api,my-org/web` |
 | `EXPOSURE_TARGETS` | no | `i-0abc123,alb:main` (or `account`) |
 | `LOG_SOURCES` | no | `/web/apache,/api/app` |
+| `INSPECT_INSTANCES` | no (host inspection off when empty) | `i-0abc123,i-0def456` |
+| `WEB_ROOTS` | no | `/var/www` (default) |
 | `KMS_KEY_ID` | no | use SSE-KMS instead of SSE-S3 |
 
 **Environment secrets:**

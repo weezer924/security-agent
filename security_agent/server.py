@@ -1,4 +1,4 @@
-"""MCP server exposing the five read-only security tools.
+"""MCP server exposing the read-only security tools (five data tools + opt-in host inspection).
 
 Run over stdio:  ``security-agent-mcp``  (or ``python -m security_agent.server``)
 
@@ -35,7 +35,7 @@ from .models import (
     PackageRef,
     TimeRange,
 )
-from .tools import cloudtrail, cves, exposure, inventory, logs
+from .tools import cloudtrail, cves, exposure, host, inventory, logs
 from .util import DiskCache
 
 READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=True)
@@ -73,7 +73,7 @@ def build_server(deps: Deps | None = None) -> MCPServer:
         "security-agent",
         instructions=(
             "Read-only security tools. Chain them: list_inventory -> lookup_cves -> map_exposure -> "
-            "query_logs / query_cloudtrail. Errors start with a code (NOT_FOUND, PERMISSION_DENIED, TIMEOUT, ...); "
+            "inspect_host (if hosts are configured) -> query_logs / query_cloudtrail. Errors start with a code (NOT_FOUND, PERMISSION_DENIED, TIMEOUT, ...); "
             "an empty list means the source was checked and had nothing."
         ),
     )
@@ -142,6 +142,25 @@ def build_server(deps: Deps | None = None) -> MCPServer:
     ) -> CloudTrailQueryResult:
         """Find account-level actions in CloudTrail (last 90 days): did anyone actually change anything?"""
         return cloudtrail.query_cloudtrail(time_range.start, time_range.end, filters, limit, aws=d.aws)
+
+    @mcp.tool(annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True,
+                                          open_world_hint=True))
+    def inspect_host(
+        instance_id: Annotated[str, Field(description="EC2 instance id; must be in the operator's inspection list")],
+        check: Annotated[host.Check, Field(description=(
+            "packages: installed packages and versions; listening_ports: listening sockets with owning process; "
+            "processes: running processes (args redacted); recent_web_files: script files recently modified under "
+            "the web root, and script files in upload/cache/tmp dirs; cron: crontabs and systemd timers"))],
+        web_root: Annotated[str | None, Field(description="One of the operator's configured web roots")] = None,
+        days: Annotated[Literal["1", "3", "7", "14", "30"], Field(description="Look-back for recent_web_files")] = "7",
+        name_filter: Annotated[str | None, Field(description="Package name substring for `packages`")] = None,
+    ) -> host.HostInspection:
+        """Run one fixed, read-only check inside a server via SSM Run Command (no free-form commands).
+
+        Use it to confirm what is really installed and running, whether a vulnerable service is listening, and
+        whether there are signs of compromise (unexpected script files in upload dirs, odd cron entries).
+        Each call runs a command on the host, so ask only for the checks you need."""
+        return host.inspect_host(instance_id, check, web_root=web_root, days=days, name_filter=name_filter, aws=d.aws)
 
     return mcp
 

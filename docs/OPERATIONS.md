@@ -26,6 +26,7 @@ flowchart TD
 | --- | --- | --- |
 | Clone | `SCAN_REPO_TOKEN` (fine-grained PAT, Contents: read) | Runner disk only |
 | Scan | OIDC role `security-agent-weekly-scan` | Nothing (read-only actions) |
+| Host inspection (opt-in) | Same role | Nothing; may run the one SSM document on tagged instances (read-only checks, as root on the host) |
 | Publish | Same role | `s3://<bucket>/<prefix>/*` only, encrypted uploads only |
 | Slack | Incoming webhook | The one channel the webhook belongs to |
 
@@ -57,6 +58,9 @@ model's judgement, the evidence is what the tools returned.
 | `agent stopped: cost ... passed the hard stop` | Very large scope or logs | Raise `max_cost` for a manual run, or narrow `SCAN_REPOS` / `LOG_SOURCES` |
 | Slack shows "Not checked: N item(s)" | Tool errors recorded in `gaps` (often `RATE_LIMITED` or `PERMISSION_DENIED`) | Read the gaps in `report.md`; add `ADVISORY_GITHUB_TOKEN` / `NVD_API_KEY`, or the missing IAM action |
 | Fails at upload with `AccessDenied` | `S3_URI` prefix differs from the Terraform `prefix` | Make them match |
+| `inspect_host` returns `NOT_FOUND ... not a managed SSM instance` | SSM agent offline or instance has no SSM instance profile | Check the instance in Systems Manager → Fleet Manager |
+| `inspect_host` returns `PERMISSION_DENIED` from SSM | Instance lacks the `SecurityAgentInspect=true` tag, or `enable_host_inspection` is off | Tag the instance / apply Terraform with the flag |
+| `inspect_host` returns `NOT_CONFIGURED: SSM document ... not found` | Document not created in this region | `enable_host_inspection = true` in the scan region |
 | No Slack message at all | Webhook revoked, or failure before the notify step | Check the Actions run; rotate the webhook |
 | Scheduled run did not start | Workflow disabled, or not on the default branch | Actions tab, enable workflow; scheduled runs only use the default branch |
 
@@ -92,9 +96,20 @@ After any rotation, run the workflow once by hand and check Slack and S3.
 | Repositories | `SCAN_REPOS` variable (and give the PAT access) |
 | Services / OS versions not in lockfiles | `SECURITY_INVENTORY_YAML` secret |
 | Hosts and load balancers for exposure | `EXPOSURE_TARGETS` (`i-...`, `alb:<name>`, `account`) |
+| Hosts to inspect inside | Tag the instance `SecurityAgentInspect=true` and add it to `INSPECT_INSTANCES`; web roots in `WEB_ROOTS` |
 | Log groups | `LOG_SOURCES`, plus the log group in the role's `logs:FilterLogEvents` resource if you narrow it |
 | Schedule | `cron` in `.github/workflows/weekly-scan.yml` |
 | Budget / window for one run | Run workflow inputs `max_cost`, `since` |
+
+## Host inspection: before you turn it on
+
+It runs fixed read-only commands as root on the hosts you list. Before enabling it on production:
+
+- Agree with whoever owns those servers; SSM command history will show `security-agent inspect_host <check>`.
+- Restrict who can change `SecurityAgent-HostInspect` (`ssm:UpdateDocument`) and the role's policies.
+- Try it on a staging host first: `security-agent scan --inspect-host i-... --max-cost 1`.
+- To stop it at once: remove the tag from the instance, or empty `INSPECT_INSTANCES`, or set
+  `enable_host_inspection = false`.
 
 ## Turning it off
 

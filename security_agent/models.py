@@ -1,4 +1,4 @@
-"""Fixed output schemas for the five tools (spec: 固定 schema).
+"""Fixed output schemas for the tools (fixed schemas, per the interface spec).
 
 The field names match the interface doc. A few optional fields were added
 (``ecosystem``, ``detail``, ``url``) where the agent needs them to chain tools;

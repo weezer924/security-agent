@@ -31,7 +31,7 @@ def server_env() -> dict[str, str]:
 
 def _scan(args: argparse.Namespace) -> int:
     task = task_prompt(scope=args.scope, targets=args.target, log_sources=args.log_source, since=args.since,
-                       notes=args.notes)
+                       notes=args.notes, inspect_hosts=args.inspect_host)
     env = server_env()
     local = [str(Path(x).expanduser().resolve()) for x in args.scope if not x.startswith("host:")]
     if args.scope:
@@ -39,6 +39,10 @@ def _scan(args: argparse.Namespace) -> int:
     if local:
         # The model may only read the paths given on the command line.
         env["SECURITY_AGENT_ALLOWED_PATHS"] = ",".join(local)
+    if args.inspect_host:
+        env["SECURITY_AGENT_INSPECT_INSTANCES"] = ",".join(args.inspect_host)
+    if args.web_root:
+        env["SECURITY_AGENT_WEB_ROOTS"] = ",".join(args.web_root)
     server = StdioServerParameters(command=sys.executable, args=["-m", "security_agent.server"], env=env)
 
     def on_event(kind: str, data: object) -> None:
@@ -122,6 +126,11 @@ def main(argv: list[str] | None = None) -> int:
                    help="Repo dir, lockfile, manifest .yaml, or host:<instance-id>. Repeatable.")
     s.add_argument("--target", action="append", default=[], help="Exposure target: i-<id>, alb:<name>, account")
     s.add_argument("--log-source", action="append", default=[], help="Log group or docker:<container>")
+    s.add_argument("--inspect-host", action="append", default=[],
+                   help="EC2 instance the agent may inspect via the SSM document (runs fixed read-only checks "
+                        "on the host). Repeatable. Off unless given.")
+    s.add_argument("--web-root", action="append", default=[],
+                   help="Web root inspect_host may search (default /var/www). Repeatable.")
     s.add_argument("--since", default="-7d", help="Evidence window start, e.g. -7d or 2026-03-01T00:00:00Z")
     s.add_argument("--notes", help="Extra context for the agent (incident notes, what you suspect)")
     s.add_argument("--runs", default="runs", help="Where to save runs")

@@ -40,6 +40,23 @@ variable "create_oidc_provider" {
   default     = true
 }
 
+variable "enable_host_inspection" {
+  description = "Create the SSM inspection document and let the role run it on opted-in instances"
+  type        = bool
+  default     = false
+}
+
+variable "inspect_tag_key" {
+  description = "Instances must carry this tag (value below) before the role may run the document on them"
+  type        = string
+  default     = "SecurityAgentInspect"
+}
+
+variable "inspect_tag_value" {
+  type    = string
+  default = "true"
+}
+
 variable "retention_days" {
   type    = number
   default = 180
@@ -103,6 +120,51 @@ resource "aws_iam_role_policy" "write_results" {
   name   = "write-scan-results"
   role   = aws_iam_role.scan.id
   policy = data.aws_iam_policy_document.write_results.json
+}
+
+# ---------------------------------------------------------------- host inspection (opt-in)
+# The only thing here that executes on servers. The role may run exactly one document, and only on instances
+# that carry the opt-in tag. The document's checks are read-only and its parameters are enumerated/patterned.
+
+data "aws_region" "current" {}
+
+resource "aws_ssm_document" "host_inspect" {
+  count           = var.enable_host_inspection ? 1 : 0
+  name            = "SecurityAgent-HostInspect"
+  document_type   = "Command"
+  document_format = "YAML"
+  content         = file("${path.module}/../ssm/host-inspect.yaml")
+}
+
+data "aws_iam_policy_document" "host_inspect" {
+  count = var.enable_host_inspection ? 1 : 0
+  statement {
+    sid       = "RunOnlyTheInspectionDocument"
+    actions   = ["ssm:SendCommand"]
+    resources = [aws_ssm_document.host_inspect[0].arn]
+  }
+  statement {
+    sid       = "OnlyOnOptedInInstances"
+    actions   = ["ssm:SendCommand"]
+    resources = ["arn:aws:ec2:${data.aws_region.current.name}:${data.aws_caller_identity.current.account_id}:instance/*"]
+    condition {
+      test     = "StringEquals"
+      variable = "ssm:resourceTag/${var.inspect_tag_key}"
+      values   = [var.inspect_tag_value]
+    }
+  }
+  statement {
+    sid       = "ReadResults"
+    actions   = ["ssm:GetCommandInvocation", "ssm:ListCommandInvocations"]
+    resources = ["*"]
+  }
+}
+
+resource "aws_iam_role_policy" "host_inspect" {
+  count  = var.enable_host_inspection ? 1 : 0
+  name   = "host-inspection"
+  role   = aws_iam_role.scan.id
+  policy = data.aws_iam_policy_document.host_inspect[0].json
 }
 
 resource "aws_s3_bucket" "results" {

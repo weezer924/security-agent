@@ -7,7 +7,7 @@ boundaries are. For setup and day-to-day running, see [OPERATIONS.md](OPERATIONS
 
 Known-CVE scanners answer "does this dependency have a CVE?". This project answers "does that CVE matter to *us*, is
 it reachable, and did anyone use it?", then drafts the smallest fix. It is split into two layers with a hard line
-between them: a **read-only tool layer** (an MCP server with five tools) and an **agent layer** (Claude in a tool
+between them: a **read-only tool layer** (an MCP server with five data tools and an opt-in host inspection tool) and an **agent layer** (Claude in a tool
 loop) whose only output is a written assessment. Every change to infrastructure is a *proposal*; a human approves
 it, and a human applies it. The code has no path that changes anything outside `runs/`.
 
@@ -25,6 +25,7 @@ flowchart TB
             T3[map_exposure]
             T4[query_logs]
             T5[query_cloudtrail]
+            T6["inspect_host<br/>(opt-in)"]
         end
         CLI --> AGENT
         AGENT <-->|"MCP over stdio"| mcp
@@ -35,6 +36,7 @@ flowchart TB
     subgraph sources["Read-only data sources"]
         SRC[("Repos, lockfiles,<br/>inventory manifest")]
         AWS["AWS: SSM, EC2, ELB,<br/>CloudWatch Logs, CloudTrail"]
+        HOST["EC2 hosts (tagged)<br/>via SSM Run Command,<br/>fixed read-only document"]
         ADV["GitHub Advisory DB"]
         NVD["NVD CVE API"]
         CF["Cloudflare API (optional)"]
@@ -54,7 +56,7 @@ flowchart TB
 
 | Component | Code | Responsibility |
 | --- | --- | --- |
-| MCP server | `security_agent/server.py`, `security_agent/tools/` | Five read-only tools with fixed schemas and explicit error codes |
+| MCP server | `security_agent/server.py`, `security_agent/tools/` | Read-only tools with fixed schemas and explicit error codes |
 | Agent loop | `security_agent/agent.py`, `prompts.py` | Drives Claude through the tools; enforces budget and result-size limits; ends at `submit_assessment` |
 | Assessment model | `security_agent/assessment.py` | Findings (verdict, exposure, exploitation, evidence) and proposals (artifact, verification, rollback) |
 | Review | `security_agent/review.py` | Human approval gate with an audit trail; exports approved artifacts |
@@ -64,7 +66,7 @@ flowchart TB
 
 ## The tool layer
 
-All five tools are annotated read-only and idempotent. Their outputs are Pydantic models, so the shape never drifts
+All tools are annotated read-only and idempotent. Their outputs are Pydantic models, so the shape never drifts
 between runs (which is what makes week-over-week comparison possible). Failures are never an empty list: each error
 starts with a code the agent can reason about.
 
@@ -75,6 +77,7 @@ starts with a code the agent can reason about.
 | `map_exposure` | EC2 instances and security groups, ELBv2 listeners and targets, Cloudflare DNS | Lists every internet path separately; addresses are pseudonymised |
 | `query_logs` | CloudWatch Logs `FilterLogEvents`, `docker logs` | Regex filter, scan cap, redaction before return |
 | `query_cloudtrail` | CloudTrail `LookupEvents` | Most selective filter server-side, the rest client-side |
+| `inspect_host` | Inside an EC2 host, through one SSM document | Off unless instances are listed; fixed checks only; see [Host inspection](#host-inspection) |
 
 Error codes: `INVALID_INPUT`, `NOT_FOUND`, `PERMISSION_DENIED`, `TIMEOUT`, `RATE_LIMITED`, `NOT_CONFIGURED`,
 `UPSTREAM_ERROR`. The agent loop adds `RESULT_TOO_LARGE` (result over the size cap; refused, never truncated) and
@@ -168,6 +171,62 @@ flowchart LR
 Redaction is regex-based. URL paths, user agents and query strings other than known secret keys pass through; treat
 the Claude API as a recipient of log content.
 
+## Host inspection
+
+Some questions can only be answered from inside the server: is the vulnerable package really the installed one,
+is the service listening, did a script file appear in an upload directory. `inspect_host` answers them through SSM
+Run Command, without SSH, without an agent of our own on the host, and without letting the model write commands.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Claude
+    participant T as inspect_host (MCP)
+    participant S as AWS SSM
+    participant H as EC2 host (tagged)
+
+    C->>T: instance_id, check = recent_web_files, days = 7
+    T->>T: instance in operator list? check / days in enum?<br/>web_root in configured roots and pattern?
+    T->>S: SendCommand(document = SecurityAgent-HostInspect, parameters)
+    S->>S: IAM: this document only, instance has opt-in tag<br/>document: allowedValues / allowedPattern
+    S->>H: run the fixed script for that check (60 s timeout)
+    H-->>S: stdout (line-capped by the script)
+    T->>S: GetCommandInvocation (poll)
+    S-->>T: status, exit code, output (max 24,000 chars)
+    T-->>C: max 400 lines of 300 chars, redacted
+```
+
+| Check | What it runs (read-only) |
+| --- | --- |
+| `packages` | `dpkg-query -W` or `rpm -qa`, optional name filter, 800 lines max |
+| `listening_ports` | `ss -ltnup` (falls back to `netstat`), with owning process |
+| `processes` | `ps -eo user,pid,ppid,etimes,comm,args`, top 200 by CPU |
+| `recent_web_files` | `find` under the web root for script files modified in the last N days, plus script files in `uploads/`, `upload/`, `cache/`, `tmp/` of any age |
+| `cron` | `/etc/crontab`, `/etc/cron.d/*`, user crontabs, `systemctl list-timers` |
+
+Layers that keep it to these checks:
+
+1. **Operator allowlist:** only instances passed with `--inspect-host` (CI: `INSPECT_INSTANCES`) and web roots from
+   `--web-root` are accepted; everything else is refused before any AWS call.
+2. **Fixed document:** the model chooses an enum value, not a command. SSM rejects any parameter outside
+   `allowedValues` / `allowedPattern`; parameters land inside single quotes, and the patterns exclude quotes, `$`,
+   `;`, spaces and `..`.
+3. **IAM:** `ssm:SendCommand` is allowed for that one document ARN, and on instances only when
+   `ssm:resourceTag/SecurityAgentInspect` is `true`.
+4. **Output:** capped by the script, by SSM (24,000 chars), and by the tool; redacted like logs.
+
+**Residual risk, stated plainly:**
+
+- This *does* execute commands on production hosts, as root (the SSM agent's user). The checks are read-only, but
+  `find` over a large web root and `ps`/`ss` cost some CPU and I/O for a few seconds.
+- Whoever can edit the SSM document or the role policy can turn this into arbitrary execution. Protect those with
+  the same care as SSH access: restrict `ssm:UpdateDocument` / `iam:PutRolePolicy`, review changes to
+  `deploy/ssm/host-inspect.yaml`.
+- Process arguments and cron lines can contain secrets in forms the regex redaction misses; that text reaches the
+  Claude API.
+- SSM keeps command history (and output, if you configure output to S3/CloudWatch) under your account's settings.
+- A compromised host can lie. Treat a clean result as "no evidence found", not proof of a clean host.
+
 ## Guardrails
 
 | Risk | Guardrail | Where |
@@ -177,6 +236,7 @@ the Claude API as a recipient of log content.
 | Partial data read as complete | Paginated inventory with totals; oversized results refused, not cut | `tools/inventory.py`, `agent.py` |
 | Errors read as "clean" | Coded errors; prompt requires them in `gaps` | `errors.py`, `prompts.py` |
 | Runaway cost | Prompt caching; budget notice at `--max-cost`, hard stop at 1.5x; 40-turn cap | `agent.py` |
+| Host inspection becomes remote execution | Fixed SSM document with enumerated/patterned parameters; operator instance allowlist; IAM limited to that document and tagged instances | `tools/host.py`, `deploy/ssm/`, `deploy/terraform/` |
 | Upstream rate limits | Retry-After / reset aware backoff, 4 attempts, no wait over 60 s | `tools/cves.py` |
 | Prompt injection via logs | Model has no side effects; evidence is shown to the reviewer; Slack carries no prose | `review.py`, `publish.py` |
 | Irreversible step approved by accident | Second confirmation by typing the proposal id | `review.py` |

@@ -123,12 +123,16 @@ jobs:
           NVD_API_KEY: ${{ secrets.NVD_API_KEY }}
           TARGETS: ${{ vars.EXPOSURE_TARGETS }}          # e.g. "i-0abc,alb:main"
           LOG_SOURCES: ${{ vars.LOG_SOURCES }}           # e.g. "/web/apache"
+          INSPECT_INSTANCES: ${{ vars.INSPECT_INSTANCES }} # e.g. "i-0abc" (opt-in; runs fixed read-only checks on hosts)
+          WEB_ROOTS: ${{ vars.WEB_ROOTS }}               # e.g. "/var/www"
           MAX_COST: ${{ inputs.max_cost || '5' }}
           SINCE: ${{ inputs.since || '-7d' }}
         run: |
           args=(--scope targets --since "$SINCE" --max-cost "$MAX_COST" --runs runs)
           IFS=',' read -ra t <<< "$TARGETS";     for x in "${t[@]}"; do x="$(echo "$x" | xargs)"; [ -n "$x" ] && args+=(--target "$x"); done
           IFS=',' read -ra l <<< "$LOG_SOURCES"; for x in "${l[@]}"; do x="$(echo "$x" | xargs)"; [ -n "$x" ] && args+=(--log-source "$x"); done
+          IFS=',' read -ra h <<< "$INSPECT_INSTANCES"; for x in "${h[@]}"; do x="$(echo "$x" | xargs)"; [ -n "$x" ] && args+=(--inspect-host "$x"); done
+          IFS=',' read -ra w <<< "$WEB_ROOTS"; for x in "${w[@]}"; do x="$(echo "$x" | xargs)"; [ -n "$x" ] && args+=(--web-root "$x"); done
           security-agent scan "${args[@]}"
 
       - name: Upload to S3 and post to Slack

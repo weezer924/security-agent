@@ -1,0 +1,93 @@
+# SSM Command document: fixed, read-only host checks for security-agent.
+#
+# The model never sends a command. It picks one `check` from allowedValues; the
+# other parameters are constrained by allowedValues / allowedPattern, which SSM
+# enforces before anything runs, so no parameter can inject shell syntax.
+# Every check only reads (dpkg/rpm queries, ss, ps, find, cat) and caps its output.
+schemaVersion: "2.2"
+description: "security-agent: read-only host inspection (fixed checks only)"
+parameters:
+  check:
+    type: String
+    description: "Which read-only check to run"
+    allowedValues:
+      - packages
+      - listening_ports
+      - processes
+      - recent_web_files
+      - cron
+  webRoot:
+    type: String
+    description: "Web root to search (recent_web_files only)"
+    default: "/var/www"
+    allowedPattern: "^/(var/www|srv|opt|usr/share/nginx|home/[a-z_][a-z0-9_-]{0,31}/public_html)(/[A-Za-z0-9_][A-Za-z0-9._-]{0,63}){0,4}$"
+  days:
+    type: String
+    description: "Look back this many days (recent_web_files only)"
+    default: "7"
+    allowedValues: ["1", "3", "7", "14", "30"]
+  nameFilter:
+    type: String
+    description: "Case-insensitive substring for package names (packages only); empty for all"
+    default: ""
+    allowedPattern: "^[A-Za-z0-9.+_-]{0,64}$"
+mainSteps:
+  - action: aws:runShellScript
+    name: inspect
+    precondition:
+      StringEquals: ["platformType", "Linux"]
+    inputs:
+      timeoutSeconds: "60"
+      runCommand:
+        - |
+          #!/bin/bash
+          set -u
+          export LC_ALL=C
+          CHECK='{{ check }}'
+          WEBROOT='{{ webRoot }}'
+          DAYS='{{ days }}'
+          NAMEFILTER='{{ nameFilter }}'
+          cap() { head -n "$1"; }
+          echo "## check=$CHECK host=$(hostname -s 2>/dev/null) at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          case "$CHECK" in
+            packages)
+              if command -v dpkg-query >/dev/null 2>&1; then
+                dpkg-query -W -f='${Package}\t${Version}\n' 2>/dev/null
+              elif command -v rpm >/dev/null 2>&1; then
+                rpm -qa --qf '%{NAME}\t%{VERSION}-%{RELEASE}\n' 2>/dev/null
+              else
+                echo "no dpkg or rpm"
+              fi | { if [ -n "$NAMEFILTER" ]; then grep -i -F -- "$NAMEFILTER"; else cat; fi; } | sort | cap 800
+              ;;
+            listening_ports)
+              if command -v ss >/dev/null 2>&1; then ss -H -ltnup 2>/dev/null | cap 200
+              else netstat -ltnup 2>/dev/null | cap 200; fi
+              ;;
+            processes)
+              ps -eo user:16,pid,ppid,etimes,comm,args --sort=-pcpu 2>/dev/null | cut -c1-300 | cap 200
+              ;;
+            recent_web_files)
+              if [ ! -d "$WEBROOT" ]; then echo "NOT_FOUND: $WEBROOT"; exit 0; fi
+              echo "## executable-type files modified in the last $DAYS days"
+              find "$WEBROOT" -xdev -type f \( -iname '*.php' -o -iname '*.phtml' -o -iname '*.phar' -o -iname '*.php[0-9]' \
+                -o -iname '*.sh' -o -iname '*.py' -o -iname '*.pl' -o -iname '*.cgi' -o -iname '.htaccess' \) \
+                -mtime -"$DAYS" -printf '%TY-%Tm-%TdT%TH:%TM %u:%g %m %s %p\n' 2>/dev/null | sort -r | cap 300
+              echo "## script files anywhere under upload/cache/tmp directories (any age)"
+              find "$WEBROOT" -xdev -type f \( -path '*/uploads/*' -o -path '*/upload/*' -o -path '*/cache/*' -o -path '*/tmp/*' \) \
+                \( -iname '*.php*' -o -iname '*.phtml' -o -iname '*.phar' -o -iname '*.sh' -o -iname '*.py' -o -iname '*.pl' \) \
+                -printf '%TY-%Tm-%TdT%TH:%TM %u:%g %m %s %p\n' 2>/dev/null | sort -r | cap 200
+              ;;
+            cron)
+              for f in /etc/crontab /etc/cron.d/*; do
+                [ -f "$f" ] || continue
+                echo "## $f"; grep -v -E '^\s*(#|$)' "$f" 2>/dev/null | cap 50
+              done
+              for f in /var/spool/cron/crontabs/* /var/spool/cron/*; do
+                [ -f "$f" ] || continue
+                echo "## user crontab $(basename "$f")"; grep -v -E '^\s*(#|$)' "$f" 2>/dev/null | cap 50
+              done
+              if command -v systemctl >/dev/null 2>&1; then
+                echo "## systemd timers"; systemctl list-timers --all --no-pager --no-legend 2>/dev/null | cap 50
+              fi
+              ;;
+          esac

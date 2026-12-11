@@ -88,7 +88,7 @@ async def test_loop_runs_tools_then_returns_assessment(server):
     assert req["fallbacks"] == "default"
     assert req["cache_control"] == {"type": "ephemeral"}
     names = {t["name"] for t in req["tools"]}
-    assert names == {"list_inventory", "lookup_cves", "map_exposure", "query_logs", "query_cloudtrail",
+    assert names == {"list_inventory", "lookup_cves", "map_exposure", "inspect_host", "query_logs", "query_cloudtrail",
                      "submit_assessment"}
     # the tool result for list_inventory is fed back as JSON with the manifest services
     tool_result = client.requests[1]["messages"][2]["content"][0]
