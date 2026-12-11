@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "security-agent": {
+      "command": "security-agent-mcp",
+      "env": {
+        "AWS_PROFILE": "security-readonly",
+        "AWS_REGION": "ap-northeast-1",
+        "SECURITY_AGENT_SCOPE": "/path/to/repo,/path/to/security-inventory.yaml"
+      }
+    }
+  }
+}

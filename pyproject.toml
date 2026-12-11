@@ -1,0 +1,33 @@
+[project]
+name = "security-agent"
+version = "0.1.0"
+description = "CVE detection to targeted mitigation. Read-only MCP tools; the agent proposes, a human approves."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "mcp>=2.3,<3",
+    "anthropic>=2.20,<3",
+    "boto3>=1.40",
+    "httpx>=0.27",
+    "pydantic>=2.7",
+    "pyyaml>=6",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-asyncio>=0.23"]
+
+[project.scripts]
+security-agent = "security_agent.cli:main"
+security-agent-mcp = "security_agent.server:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["security_agent*"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]

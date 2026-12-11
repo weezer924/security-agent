@@ -1,0 +1,4 @@
+# pinned
+Django==3.2.1
+requests[security]==2.25.0 ; python_version >= "3.8"
+flask>=2.0

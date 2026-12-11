@@ -1,0 +1,144 @@
+# security-agent
+
+CVE detection → targeted mitigation, built on MCP. **The agent proposes, a human approves.**
+
+Scanners like Dependabot, Trivy and Snyk already tell you a dependency has a CVE. This agent answers the next
+question: *does this CVE actually affect us?* It combines the version inventory with internet exposure, access logs
+and CloudTrail, then drafts the smallest mitigation that covers every entry point, the root-cause upgrade, and any
+notice that needs to go out. Nothing is applied until a person approves it.
+
+A common failure mode it is built to catch: a self-managed PHP application reachable through several entry points at
+once (a CDN, a load balancer that accepts any Host header, the origin IP, a forgotten side service on another port).
+Locking down one security group doesn't close the others, so a mitigation has to sit at a layer every path passes
+through. `map_exposure` exists to make all of those paths visible up front.
+
+## How it fits together
+
+```
+ security-agent scan ──► Claude (claude-opus-5-5, manual tool loop)
+                           │  read-only MCP tools (security-agent-mcp)
+                           ├─ list_inventory    lockfiles, manifest, SSM inventory
+                           ├─ lookup_cves       GitHub Advisory DB, NVD
+                           ├─ map_exposure      EC2 / SG / ALB / Cloudflare
+                           ├─ query_logs        CloudWatch Logs, docker logs (redacted)
+                           └─ query_cloudtrail  LookupEvents
+                           ▼
+                         submit_assessment ──► runs/<id>/assessment.json + report.md
+                                                  │
+ security-agent review runs/<id> ◄────────────────┘  approve / reject / skip each proposal
+                           ▼
+                         runs/<id>/approved/<P#>/  artifacts + APPLY.md (applied by a human)
+```
+
+| Layer | Automatic | Needs a human |
+| --- | --- | --- |
+| Scan, CVE lookup, exposure map | ✅ read-only | |
+| Log and CloudTrail forensics | ✅ read-only, redacted | |
+| Mitigation config, upgrade PR text, notice draft, tests | ✅ drafted as artifacts | |
+| Applying config to prod, forced upgrades, mass email, SG / key changes | | ✅ approve in `review`, then apply |
+
+## The five tools
+
+All five are read-only, idempotent, and return fixed schemas (`security_agent/models.py`). Failures are explicit:
+every error starts with a code (`NOT_FOUND`, `PERMISSION_DENIED`, `TIMEOUT`, `RATE_LIMITED`, `NOT_CONFIGURED`,
+`INVALID_INPUT`, `UPSTREAM_ERROR`), and an empty list always means "checked, nothing there".
+
+| Tool | Input | Output (per item) |
+| --- | --- | --- |
+| `list_inventory` | `scope?` (dirs, lockfiles, `.yaml` manifest, `host:<instance-id>`), `type?` | `{name, version, type, location, ecosystem}` |
+| `lookup_cves` | `items: [{name, version, ecosystem?}]` | `{cve_id, severity, affected_range, summary, source, published_at, url, fixed_version}` |
+| `map_exposure` | `target`: `i-<id>`, `alb:<name>`, or `account` | `{path_or_host, type, port, internet_reachable, detail}` |
+| `query_logs` | `source` (log group or `docker:<name>`), `time_range`, `pattern` (regex), `limit` | `{timestamp, source, message}` + `truncated` |
+| `query_cloudtrail` | `time_range`, `filters {actor, event_name, resource}`, `limit` | `{time, actor, action, resource, source_ip, result}` + `truncated` |
+
+Notes:
+
+- **Inventory** reads `package-lock.json`, `requirements.txt` (pinned lines), `poetry.lock`, `composer.lock`,
+  `Gemfile.lock`, `go.mod`, plus a `security-inventory.yaml` manifest for things no lockfile describes (PHP,
+  WordPress, Apache...). See `examples/security-inventory.yaml`.
+- **CVE lookup** sends package ecosystems to the GitHub Advisory Database and services to NVD (CPE match). It returns
+  facts only; the agent decides whether we are affected. Results are cached on disk for 6 hours.
+- **Local paths are allowlisted.** The model chooses the `scope` argument, so `list_inventory` only reads paths
+  under the roots the operator gave (`--scope`, or `SECURITY_AGENT_ALLOWED_PATHS`; default: the current directory).
+  Anything else, including `..` and symlink escapes, returns `PERMISSION_DENIED`.
+- **Exposure output hides addresses.** Public IPs become the same `ip-xxxxxxxx` pseudonyms the log tool uses (so
+  "this IP is our origin" still correlates), and ALB DNS names become `<lb name> (elb dns <hash>)`.
+- **CVE lookups back off on rate limits** (429, GitHub 403 with `x-ratelimit-remaining: 0`, NVD 403/503), honouring
+  `Retry-After` / `x-ratelimit-reset`, up to 4 attempts. A wait longer than 60 s is not slept through; the tool
+  returns `RATE_LIMITED` and the agent records the gap.
+- **Logs** are redacted before they leave the tool: public IPs become stable pseudonyms (`ip-1a2b3c4d`, so repeat
+  visitors can still be correlated), and tokens, keys, cookies, emails and phone numbers are removed.
+- **CloudTrail** sends the most selective filter to `LookupEvents` (which accepts one) and applies the rest locally.
+
+## Setup
+
+```bash
+python -m venv .venv && . .venv/bin/activate
+pip install -e ".[dev]"
+ant auth login   # or set ANTHROPIC_API_KEY
+```
+
+AWS: use a dedicated read-only role. `iam/security-agent-readonly.json` lists the only actions the tools call.
+
+| Variable | Purpose |
+| --- | --- |
+| `AWS_PROFILE` / `SECURITY_AGENT_AWS_PROFILE`, `AWS_REGION` | AWS credentials and region |
+| `GITHUB_TOKEN` | Higher GitHub Advisory rate limit (no scopes needed) |
+| `NVD_API_KEY` | Higher NVD rate limit |
+| `CLOUDFLARE_API_TOKEN` | Optional: include proxied Cloudflare records in `map_exposure` (Zone:Read, DNS:Read) |
+| `SECURITY_AGENT_SCOPE` | Default inventory scope, comma-separated |
+| `SECURITY_AGENT_ALLOWED_PATHS` | Local roots `list_inventory` may read (set automatically from `--scope`) |
+| `SECURITY_AGENT_KEEP_IPS=1` | Turn off IP / ALB DNS pseudonymisation (logs, CloudTrail, exposure) |
+
+`security-agent scan` starts the MCP server with only the variables its tools need (`AWS_*`, `GITHUB_TOKEN`,
+`NVD_API_KEY`, `CLOUDFLARE_API_TOKEN`, `SECURITY_AGENT_*`, proxy settings). The Anthropic key never reaches the
+tool process.
+
+## Use
+
+```bash
+security-agent scan \
+  --scope ./my-app --scope ./security-inventory.yaml \
+  --target i-0abc123 \
+  --log-source /web/apache --log-source docker:web \
+  --since -7d --max-cost 5 \
+  --notes "Seeing multipart POSTs to unexpected .php paths"
+
+security-agent review runs/20261211T050000Z
+```
+
+`scan` prints the summary and writes `report.md`. `review` shows each proposal and records the decision, reviewer
+and time in `decisions.json`. Proposals marked irreversible need the id typed again. Approved proposals are exported
+to `runs/<id>/approved/<P#>/` with their artifacts and an `APPLY.md`. **The tool never applies them.**
+
+The MCP server also works on its own in any MCP client (Claude Desktop, Claude Code):
+see `examples/claude-desktop-config.json`.
+
+## Model and API settings
+
+`claude-opus-5-5` with adaptive thinking at `high` effort (`--effort` to change), streaming.
+
+Cost control: automatic prompt caching is on (`cache_control` on every request), so the growing history is billed at
+the cache-read rate after the first turn. `--max-cost` (default $5, estimated from token usage at list prices) sets a
+budget: when a turn crosses it, the agent gets an operator notice to submit what it has, further read-tool calls are
+refused with `BUDGET_EXHAUSTED`, and at 1.5x the budget the run stops. `scan` prints the estimated cost and the cache
+read/write token counts. Server-side refusal
+fallbacks are on (`fallbacks: "default"`, beta `server-side-fallback-2026-07-01`), since security triage text can
+trip safety classifiers; if the whole chain declines, the run stops with a clear error. The loop is a manual tool loop
+rather than the SDK tool runner so the approval boundary is explicit: the model's only output is `submit_assessment`.
+
+## Tests
+
+```bash
+pytest -q
+```
+
+AWS calls are stubbed with botocore `Stubber`, GitHub Advisory / NVD with `httpx.MockTransport`, and the agent loop
+with a scripted fake client against the real in-process MCP server. The exposure test covers a typical multi-path
+shape (origin :80, side port :8080, ALB listeners).
+
+## Next steps
+
+- Memory + dedup: compare with the previous run and report only new or changed findings.
+- Approval in Slack: post proposals, apply on an approve button, keep the audit trail.
+- More inventory sources (container images via ECR scan results, ECS task definitions).
