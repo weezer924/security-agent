@@ -45,7 +45,7 @@ every error starts with a code (`NOT_FOUND`, `PERMISSION_DENIED`, `TIMEOUT`, `RA
 
 | Tool | Input | Output (per item) |
 | --- | --- | --- |
-| `list_inventory` | `scope?` (dirs, lockfiles, `.yaml` manifest, `host:<instance-id>`), `type?` | `{name, version, type, location, ecosystem}` |
+| `list_inventory` | `scope?` (dirs, lockfiles, `.yaml` manifest, `host:<instance-id>`), `type?`, `name?`, `direct_only?`, `include_dev?`, `cursor?`, `limit?` (default 200) | page of `{name, version, type, location, ecosystem, direct, dev}` + `total`, `next_cursor`, `counts` |
 | `lookup_cves` | `items: [{name, version, ecosystem?}]` | `{cve_id, severity, affected_range, summary, source, published_at, url, fixed_version}` |
 | `map_exposure` | `target`: `i-<id>`, `alb:<name>`, or `account` | `{path_or_host, type, port, internet_reachable, detail}` |
 | `query_logs` | `source` (log group or `docker:<name>`), `time_range`, `pattern` (regex), `limit` | `{timestamp, source, message}` + `truncated` |
@@ -58,6 +58,12 @@ Notes:
   WordPress, Apache...). See `examples/security-inventory.yaml`.
 - **CVE lookup** sends package ecosystems to the GitHub Advisory Database and services to NVD (CPE match). It returns
   facts only; the agent decides whether we are affected. Results are cached on disk for 6 hours.
+- **Inventory is paginated.** A large monorepo lockfile is thousands of packages, far more than one tool result can
+  carry, and a result that gets cut off silently looks complete. `list_inventory` returns pages in a stable order
+  (services, OS packages, direct deps, then transitive, dev-only last) with `total` and a `next_cursor`; the agent
+  is told to page until `next_cursor` is null. A cursor is tied to the inventory and filters it came from, so a
+  changed lockfile mid-run is an error, not a skipped page. In the agent loop, any tool result over the size cap is
+  refused with `RESULT_TOO_LARGE` instead of being truncated.
 - **Local paths are allowlisted.** The model chooses the `scope` argument, so `list_inventory` only reads paths
   under the roots the operator gave (`--scope`, or `SECURITY_AGENT_ALLOWED_PATHS`; default: the current directory).
   Anything else, including `..` and symlink escapes, returns `PERMISSION_DENIED`.

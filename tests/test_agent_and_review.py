@@ -202,3 +202,15 @@ def test_cli_passes_only_tool_env_to_server(monkeypatch):
     env = server_env()
     assert env["AWS_PROFILE"] == "ro" and env["GITHUB_TOKEN"] == "gh"
     assert "ANTHROPIC_API_KEY" not in env
+
+
+async def test_oversized_tool_result_is_refused_not_cut(server, monkeypatch):
+    monkeypatch.setattr("security_agent.agent.MAX_TOOL_RESULT_CHARS", 200)
+    client = FakeClient([
+        response(block(type="tool_use", id="t1", name="list_inventory", input={})),
+        response(block(type="tool_use", id="t2", name="submit_assessment", input=ASSESSMENT)),
+    ])
+    await run_agent("assess", server, client=client)
+    result = client.requests[1]["messages"][2]["content"][0]
+    assert result["is_error"] is True and result["content"].startswith("RESULT_TOO_LARGE")
+    assert "wordpress" not in result["content"]

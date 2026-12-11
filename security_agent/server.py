@@ -30,7 +30,7 @@ from .models import (
     CloudTrailQueryResult,
     CveLookupResult,
     ExposureEntry,
-    InventoryItem,
+    InventoryPage,
     LogQueryResult,
     PackageRef,
     TimeRange,
@@ -85,12 +85,21 @@ def build_server(deps: Deps | None = None) -> MCPServer:
                         "Local paths must be inside the operator's allowed scope. Defaults to that scope.")] = None,
         type: Annotated[Literal["os-package", "app-dependency", "service"] | None,
                         Field(description="Only return this type")] = None,
-    ) -> list[InventoryItem]:
+        name: Annotated[str | None, Field(description="Only names containing this text (case-insensitive)")] = None,
+        direct_only: Annotated[bool, Field(description="Only direct dependencies (plus services/OS packages)")] = False,
+        include_dev: Annotated[bool, Field(description="Include dev-only dependencies")] = True,
+        cursor: Annotated[str | None, Field(description="next_cursor from the previous page")] = None,
+        limit: Annotated[int, Field(ge=1, le=500, description="Items per page")] = inventory.DEFAULT_PAGE_SIZE,
+    ) -> InventoryPage:
         """List services and dependencies with versions: what are we actually running?
 
-        Output feeds lookup_cves directly (name, version, ecosystem)."""
-        return inventory.list_inventory(scope, type, ssm_client_factory=lambda: d.aws("ssm"),
-                                        default_scope=d.default_scope, allowed_roots=d.allowed_roots)
+        Paginated: check `total` and keep calling with `next_cursor` until it is null, or the inventory is
+        incomplete. Order is stable: services, OS packages, direct deps, then transitive and dev-only.
+        Items feed lookup_cves directly (name, version, ecosystem); one page fits one lookup_cves call."""
+        items = inventory.list_inventory(scope, type, ssm_client_factory=lambda: d.aws("ssm"),
+                                         default_scope=d.default_scope, allowed_roots=d.allowed_roots)
+        return inventory.page(items, cursor=cursor, limit=limit, name=name, direct_only=direct_only,
+                              include_dev=include_dev)
 
     @mcp.tool(annotations=READ_ONLY)
     def lookup_cves(

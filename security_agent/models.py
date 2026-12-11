@@ -23,6 +23,16 @@ class InventoryItem(BaseModel):
         default=None,
         description="Package ecosystem for lookup_cves (npm, pip, composer, rubygems, go) or 'cpe' for services",
     )
+    direct: bool | None = Field(default=None, description="Declared directly by the project (npm); None if unknown")
+    dev: bool | None = Field(default=None, description="Dev-only dependency; None if unknown")
+
+
+class InventoryPage(BaseModel):
+    items: list[InventoryItem]
+    total: int = Field(description="Items matching the filters across all pages")
+    offset: int
+    next_cursor: str | None = Field(description="Pass back as `cursor` for the next page; null on the last page")
+    counts: dict[str, int] = Field(description="Matching items per ecosystem/type, across all pages")
 
 
 class PackageRef(BaseModel):

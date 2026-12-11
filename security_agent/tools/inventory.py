@@ -14,8 +14,11 @@ stripped) because lookup_cves consumes this output directly.
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import re
+from collections import Counter
 import tomllib
 from collections.abc import Callable, Iterable
 from pathlib import Path
@@ -24,7 +27,7 @@ from typing import Any
 import yaml
 
 from ..errors import ErrorCode, from_aws, tool_error
-from ..models import InventoryItem
+from ..models import InventoryItem, InventoryPage
 
 MANIFEST_NAME = "security-inventory.yaml"
 _SKIP_DIRS = {"node_modules", "vendor", ".git", ".venv", "venv", "__pycache__", "dist", "build"}
@@ -43,12 +46,18 @@ def _npm(path: Path) -> Iterable[InventoryItem]:
     data = json.loads(path.read_text())
     pkgs = data.get("packages")
     if pkgs:  # lockfile v2/v3
+        root = pkgs.get("", {})
+        declared = {**root.get("dependencies", {}), **root.get("devDependencies", {}),
+                    **root.get("optionalDependencies", {})}
         for key, meta in pkgs.items():
-            if not key or "version" not in meta:
+            if not key or "version" not in meta or meta.get("link"):
                 continue
             name = meta.get("name") or key.split("node_modules/")[-1]
+            # Direct = the copy installed at the top of node_modules for a package the root declares.
+            top_level = key == f"node_modules/{name}"
             yield InventoryItem(name=name, version=normalize_version(meta["version"]), type="app-dependency",
-                                location=str(path), ecosystem="npm")
+                                location=str(path), ecosystem="npm", direct=top_level and name in declared,
+                                dev=bool(meta.get("dev") or meta.get("devOptional")))
         return
 
     def walk(deps: dict[str, Any]) -> Iterable[InventoryItem]:  # lockfile v1
@@ -219,6 +228,7 @@ def check_allowed(path: Path, allowed_roots: list[Path]) -> Path:
 def list_inventory(scope: list[str] | None, type_filter: str | None, *, ssm_client_factory: Callable[[], Any],
                    default_scope: list[str] | None = None,
                    allowed_roots: list[Path] | None = None) -> list[InventoryItem]:
+    """Full, de-duplicated inventory in a stable order (direct deps first). Use ``page`` to serve it."""
     targets = scope or default_scope or ["."]
     roots = allowed_roots if allowed_roots is not None else [Path.cwd()]
     items: list[InventoryItem] = []
@@ -236,4 +246,66 @@ def list_inventory(scope: list[str] | None, type_filter: str | None, *, ssm_clie
         if key not in seen:
             seen.add(key)
             unique.append(i)
+    # Stable order so pages don't shift between calls: services and OS packages first (fewest, often most
+    # exposed), then direct dependencies, then transitive ones; dev-only last within each group.
+    type_rank = {"service": 0, "os-package": 1, "app-dependency": 2}
+    unique.sort(key=lambda i: (type_rank[i.type], i.direct is not True, bool(i.dev), i.ecosystem or "",
+                               i.name.lower(), i.version, i.location))
     return unique
+
+
+# ----------------------------------------------------------------- pagination
+# A big monorepo lockfile is thousands of packages: hundreds of KB as one tool
+# result, which clients cut off silently. The tool returns pages instead, with
+# a total and a cursor, so the agent can tell when it has seen everything.
+
+DEFAULT_PAGE_SIZE = 200
+MAX_PAGE_SIZE = 500
+
+
+def _fingerprint(items: list[InventoryItem]) -> str:
+    h = hashlib.sha256()
+    for i in items:
+        h.update(f"{i.type}|{i.ecosystem}|{i.name}|{i.version}|{i.location}\n".encode())
+    return h.hexdigest()[:16]
+
+
+def _encode_cursor(offset: int, fp: str) -> str:
+    return base64.urlsafe_b64encode(json.dumps({"o": offset, "f": fp}).encode()).decode().rstrip("=")
+
+
+def _decode_cursor(cursor: str) -> tuple[int, str]:
+    try:
+        raw = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4))
+        data = json.loads(raw)
+        return int(data["o"]), str(data["f"])
+    except (ValueError, KeyError, TypeError) as exc:
+        raise tool_error(ErrorCode.INVALID_INPUT, "cursor is not one this tool returned") from exc
+
+
+def page(items: list[InventoryItem], *, cursor: str | None, limit: int, name: str | None = None,
+         direct_only: bool = False, include_dev: bool = True) -> InventoryPage:
+    if not 1 <= limit <= MAX_PAGE_SIZE:
+        raise tool_error(ErrorCode.INVALID_INPUT, f"limit must be 1..{MAX_PAGE_SIZE}")
+    if name:
+        needle = name.lower()
+        items = [i for i in items if needle in i.name.lower()]
+    if direct_only:
+        items = [i for i in items if i.direct or i.type != "app-dependency"]
+    if not include_dev:
+        items = [i for i in items if not i.dev]
+    fp = _fingerprint(items)
+    offset = 0
+    if cursor:
+        offset, cursor_fp = _decode_cursor(cursor)
+        if cursor_fp != fp:
+            raise tool_error(ErrorCode.INVALID_INPUT,
+                             "inventory or filters changed since this cursor was issued; start again without cursor")
+        if not 0 <= offset <= len(items):
+            raise tool_error(ErrorCode.INVALID_INPUT, "cursor offset out of range")
+    chunk = items[offset:offset + limit]
+    nxt = offset + len(chunk)
+    counts = Counter(i.ecosystem or i.type for i in items)
+    return InventoryPage(items=chunk, total=len(items), offset=offset,
+                         next_cursor=_encode_cursor(nxt, fp) if nxt < len(items) else None,
+                         counts=dict(sorted(counts.items())))

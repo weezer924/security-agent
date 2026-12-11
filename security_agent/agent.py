@@ -83,14 +83,17 @@ def mcp_tools_to_anthropic(tools: list[Any]) -> list[dict[str, Any]]:
     ]
 
 
-def _tool_result_text(result: Any) -> str:
+def _tool_result_text(result: Any) -> tuple[str, bool]:
+    """Return (text, is_error). An oversized result is refused, never cut: half a JSON list reads as a
+    complete one, which is how a partial inventory turns into "no CVEs found"."""
     if result.structured_content is not None:
         text = json.dumps(result.structured_content, ensure_ascii=False)
     else:
         text = "\n".join(getattr(c, "text", "") for c in result.content)
     if len(text) > MAX_TOOL_RESULT_CHARS:
-        text = text[:MAX_TOOL_RESULT_CHARS] + f"\n[truncated {len(text) - MAX_TOOL_RESULT_CHARS} chars; narrow the query]"
-    return text
+        return (f"RESULT_TOO_LARGE: {len(text)} chars (cap {MAX_TOOL_RESULT_CHARS}). Nothing was returned. "
+                "Call again with a smaller `limit`, fewer `items`, a narrower time range, or a filter."), True
+    return text, False
 
 
 async def run_agent(
@@ -196,11 +199,12 @@ async def _loop(task: str, mcp_server: Any, client: Any, model: str, effort: str
                     continue
                 emit("tool", {"name": tu.name, "input": tu.input})
                 res = await mcp.call_tool(tu.name, tu.input)
-                text = _tool_result_text(res)
-                runlog.tool_calls.append({"name": tu.name, "input": tu.input, "is_error": bool(res.is_error),
+                text, too_large = _tool_result_text(res)
+                is_error = bool(res.is_error) or too_large
+                runlog.tool_calls.append({"name": tu.name, "input": tu.input, "is_error": is_error,
                                           "chars": len(text)})
                 results.append({"type": "tool_result", "tool_use_id": tu.id, "content": text,
-                                "is_error": bool(res.is_error)})
+                                "is_error": is_error})
             messages.append({"role": "user", "content": results})
             if submitted is not None:
                 return submitted
