@@ -1,0 +1,3 @@
+github_repo  = "your-org/security-agent"
+bucket_name  = "your-company-security-scans"
+# create_oidc_provider = false   # if the account already trusts GitHub Actions

@@ -1,0 +1,148 @@
+# Weekly security scan. Runs on GitHub's runners on a schedule; nothing runs on your machine.
+#
+# Reads (never writes) AWS through an OIDC role, writes the run to a private encrypted S3 prefix,
+# and posts a summary to Slack. Proposals are NOT applied: a human downloads the run and reviews it.
+# Setup: see "Scheduled runs" in README.md and deploy/terraform/.
+name: weekly-scan
+
+on:
+  schedule:
+    - cron: "0 0 * * 1"        # Mondays 00:00 UTC = 09:00 JST
+  workflow_dispatch:
+    inputs:
+      max_cost:
+        description: "USD budget for model calls"
+        default: "5"
+      since:
+        description: "Evidence window start"
+        default: "-7d"
+
+permissions:
+  id-token: write   # OIDC token for the AWS role
+  contents: read
+
+concurrency:
+  group: weekly-scan
+  cancel-in-progress: false
+
+jobs:
+  # Template-safe: until the required settings exist, the weekly run ends here with a notice instead of failing.
+  preflight:
+    runs-on: ubuntu-latest
+    environment: security-scan
+    outputs:
+      ready: ${{ steps.check.outputs.ready }}
+    steps:
+      - id: check
+        env:
+          AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          S3_URI: ${{ vars.S3_URI }}
+          SCAN_REPOS: ${{ vars.SCAN_REPOS }}
+          HAS_ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY != '' }}
+          HAS_SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL != '' }}
+          HAS_SCAN_REPO_TOKEN: ${{ secrets.SCAN_REPO_TOKEN != '' }}
+          HAS_MANIFEST: ${{ secrets.SECURITY_INVENTORY_YAML != '' }}
+        run: |
+          missing=()
+          [ -z "$AWS_ROLE_ARN" ] && missing+=("variable AWS_ROLE_ARN")
+          [ -z "$AWS_REGION" ] && missing+=("variable AWS_REGION")
+          [ -z "$S3_URI" ] && missing+=("variable S3_URI")
+          [ "$HAS_ANTHROPIC_API_KEY" != "true" ] && missing+=("secret ANTHROPIC_API_KEY")
+          [ "$HAS_SLACK_WEBHOOK_URL" != "true" ] && missing+=("secret SLACK_WEBHOOK_URL")
+          if [ -z "$SCAN_REPOS" ] && [ "$HAS_MANIFEST" != "true" ]; then
+            missing+=("variable SCAN_REPOS or secret SECURITY_INVENTORY_YAML (something to scan)")
+          fi
+          if [ -n "$SCAN_REPOS" ] && [ "$HAS_SCAN_REPO_TOKEN" != "true" ]; then
+            missing+=("secret SCAN_REPO_TOKEN (needed to clone SCAN_REPOS)")
+          fi
+          if [ ${#missing[@]} -gt 0 ]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=Weekly scan not configured::Skipping. Missing in the 'security-scan' environment: $(IFS=', '; echo "${missing[*]}"). See README > Scheduled runs."
+            {
+              echo "### Weekly scan skipped: not configured yet"
+              echo ""
+              for m in "${missing[@]}"; do echo "- missing $m"; done
+              echo ""
+              echo "See README.md > Scheduled runs for the setup checklist."
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  scan:
+    needs: preflight
+    if: needs.preflight.outputs.ready == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: security-scan   # holds the secrets; add required reviewers there if you want a gate
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      SECURITY_AGENT_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: pip install .
+
+      - name: Check out repositories to scan
+        env:
+          SCAN_REPOS: ${{ vars.SCAN_REPOS }}            # e.g. "my-org/api,my-org/web"
+          SCAN_REPO_TOKEN: ${{ secrets.SCAN_REPO_TOKEN }}
+        run: |
+          mkdir -p targets
+          [ -z "$SCAN_REPOS" ] && exit 0
+          IFS=',' read -ra repos <<< "$SCAN_REPOS"
+          for r in "${repos[@]}"; do
+            r="$(echo "$r" | xargs)"; [ -z "$r" ] && continue
+            git clone --depth 1 --quiet "https://x-access-token:${SCAN_REPO_TOKEN}@github.com/${r}.git" "targets/${r//\//__}"
+            rm -rf "targets/${r//\//__}/.git"
+          done
+
+      - name: Write inventory manifest
+        env:
+          MANIFEST: ${{ secrets.SECURITY_INVENTORY_YAML }}
+        run: |
+          if [ -n "$MANIFEST" ]; then printf '%s\n' "$MANIFEST" > targets/security-inventory.yaml; fi
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: security-agent-weekly
+
+      - name: Scan
+        id: scan
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GITHUB_TOKEN: ${{ secrets.ADVISORY_GITHUB_TOKEN }}
+          NVD_API_KEY: ${{ secrets.NVD_API_KEY }}
+          TARGETS: ${{ vars.EXPOSURE_TARGETS }}          # e.g. "i-0abc,alb:main"
+          LOG_SOURCES: ${{ vars.LOG_SOURCES }}           # e.g. "/web/apache"
+          MAX_COST: ${{ inputs.max_cost || '5' }}
+          SINCE: ${{ inputs.since || '-7d' }}
+        run: |
+          args=(--scope targets --since "$SINCE" --max-cost "$MAX_COST" --runs runs)
+          IFS=',' read -ra t <<< "$TARGETS";     for x in "${t[@]}"; do x="$(echo "$x" | xargs)"; [ -n "$x" ] && args+=(--target "$x"); done
+          IFS=',' read -ra l <<< "$LOG_SOURCES"; for x in "${l[@]}"; do x="$(echo "$x" | xargs)"; [ -n "$x" ] && args+=(--log-source "$x"); done
+          security-agent scan "${args[@]}"
+
+      - name: Upload to S3 and post to Slack
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          S3_URI: ${{ vars.S3_URI }}                     # e.g. s3://my-security-scans/security-agent
+          KMS_KEY_ID: ${{ vars.KMS_KEY_ID }}
+        run: |
+          kms=(); [ -n "$KMS_KEY_ID" ] && kms=(--kms-key-id "$KMS_KEY_ID")
+          security-agent publish "${{ steps.scan.outputs.run_dir }}" --s3 "$S3_URI" "${kms[@]}" --slack
+
+      - name: Notify failure
+        if: failure()
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: |
+          security-agent publish --failed "a step failed; see the CI run logs" || true

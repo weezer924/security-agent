@@ -120,6 +120,74 @@ to `runs/<id>/approved/<P#>/` with their artifacts and an `APPLY.md`. **The tool
 The MCP server also works on its own in any MCP client (Claude Desktop, Claude Code):
 see `examples/claude-desktop-config.json`.
 
+## Scheduled runs (GitHub Actions template)
+
+`.github/workflows/weekly-scan.yml` runs the scan every Monday 00:00 UTC (09:00 JST) on GitHub's runners, and on
+demand from the Actions tab (**Run workflow**, with an optional budget and window). Nothing runs on your machine.
+Each run:
+
+1. checks out the repositories listed in `SCAN_REPOS` (and/or writes the `SECURITY_INVENTORY_YAML` manifest),
+2. assumes the AWS role through OIDC (no long-lived AWS keys in GitHub) and runs `security-agent scan` with
+   `--max-cost`,
+3. uploads the whole `runs/<id>/` directory to the private bucket (server-side encrypted),
+4. posts a short summary to Slack: counts, severities, CVE ids, components, verdicts, proposal titles and the S3
+   location. No log lines, evidence or model prose go to Slack,
+5. posts a failure notice to Slack if any step fails.
+
+Nothing is applied. To act on a run, download it and review it locally:
+
+```bash
+aws s3 cp --recursive s3://<bucket>/security-agent/<run id>/ runs/<run id>/
+security-agent review runs/<run id>
+```
+
+**Template-safe:** until the required settings below exist, the workflow's `preflight` job ends with a notice
+listing what is missing and the scan job is skipped. An unconfigured copy never fails or calls any API.
+
+### Setup checklist
+
+Everything goes in one GitHub **environment** named `security-scan` (Settings → Environments). The AWS role only
+trusts jobs running in that environment. You can add required reviewers there if each run should need a click.
+
+**AWS** (in the account to scan; `deploy/terraform/`):
+
+- [ ] Copy `terraform.tfvars.example` to `terraform.tfvars`, set `github_repo` (the repo that runs the workflow) and
+      a new `bucket_name`. Set `create_oidc_provider = false` if the account already trusts GitHub Actions.
+- [ ] `terraform init && terraform plan`, review, then `terraform apply`. It creates: the GitHub OIDC provider, role
+      `security-agent-weekly-scan` with the read-only policy from `iam/` plus `s3:PutObject` on `<bucket>/<prefix>/*`
+      only, and a bucket with public access blocked, SSE, versioning, TLS-only and encrypted-upload-only policies,
+      and 180-day expiry.
+
+**Environment variables** (Settings → Environments → security-scan → Variables):
+
+| Name | Required | Example |
+| --- | --- | --- |
+| `AWS_ROLE_ARN` | yes | Terraform output `role_arn` |
+| `AWS_REGION` | yes | `ap-northeast-1` |
+| `S3_URI` | yes | Terraform output `s3_uri` |
+| `SCAN_REPOS` | yes, unless the manifest secret is set | `my-org/api,my-org/web` |
+| `EXPOSURE_TARGETS` | no | `i-0abc123,alb:main` (or `account`) |
+| `LOG_SOURCES` | no | `/web/apache,/api/app` |
+| `KMS_KEY_ID` | no | use SSE-KMS instead of SSE-S3 |
+
+**Environment secrets:**
+
+| Name | Required | What |
+| --- | --- | --- |
+| `ANTHROPIC_API_KEY` | yes | API key for the scan |
+| `SLACK_WEBHOOK_URL` | yes | Slack incoming webhook for the target channel (Slack app → Incoming Webhooks) |
+| `SCAN_REPO_TOKEN` | if `SCAN_REPOS` is set | Fine-grained PAT, **Contents: read-only** on just those repos |
+| `SECURITY_INVENTORY_YAML` | no | Contents of a `security-inventory.yaml` (services/OS versions); kept out of git |
+| `ADVISORY_GITHUB_TOKEN` | no | Any token, raises the GitHub Advisory rate limit |
+| `NVD_API_KEY` | no | Raises the NVD rate limit |
+
+**Then:**
+
+- [ ] Actions tab → weekly-scan → **Run workflow** once by hand and check the Slack message and the S3 objects.
+- [ ] After that it runs every Monday by itself. Scheduled workflows only run from the default branch.
+
+Each run costs model tokens up to `--max-cost` (default $5) plus a few Actions minutes.
+
 ## Model and API settings
 
 `claude-opus-5-5` with adaptive thinking at `high` effort (`--effort` to change), streaming.

@@ -62,6 +62,9 @@ def _scan(args: argparse.Namespace) -> int:
           f"Estimated cost ${runlog.cost_usd:.2f} (tokens in {runlog.input_tokens}, cache read "
           f"{runlog.cache_read_tokens}, cache write {runlog.cache_write_tokens}, out {runlog.output_tokens}).")
     print(f"Report: {run_dir / 'report.md'}")
+    if gh_out := os.environ.get("GITHUB_OUTPUT"):
+        with open(gh_out, "a") as fh:
+            fh.write(f"run_dir={run_dir}\n")
     print(f"Review: security-agent review {run_dir}")
     return 0
 
@@ -74,6 +77,39 @@ def _review(args: argparse.Namespace) -> int:
     decisions = review_mod.review(run_dir, reviewer=args.reviewer, only=args.only or None)
     counts = {k: sum(1 for d in decisions.values() if d.decision == k) for k in ("approved", "rejected", "skipped")}
     print(f"\nDone: {counts['approved']} approved, {counts['rejected']} rejected, {counts['skipped']} skipped.")
+    return 0
+
+
+def _publish(args: argparse.Namespace) -> int:
+    import boto3
+
+    from . import publish
+
+    run_url = os.environ.get("SECURITY_AGENT_RUN_URL")
+    webhook = os.environ.get("SLACK_WEBHOOK_URL")
+    if args.failed:
+        if not webhook:
+            print("SLACK_WEBHOOK_URL not set; nothing to send", file=sys.stderr)
+            return 1
+        publish.post_slack(webhook, publish.failure_payload(reason=args.failed, run_url=run_url))
+        return 0
+
+    run_dir = Path(args.run_dir)
+    assessment = review_mod.load(run_dir)
+    location = None
+    if args.s3:
+        location = publish.upload_run(run_dir, args.s3, boto3.client("s3"), kms_key_id=args.kms_key_id)
+        print(f"Uploaded to {location}")
+    if args.slack:
+        if not webhook:
+            print("SLACK_WEBHOOK_URL not set", file=sys.stderr)
+            return 1
+        cost = None
+        if (run_dir / "runlog.json").exists():
+            cost = json.loads((run_dir / "runlog.json").read_text()).get("cost_usd")
+        publish.post_slack(webhook, publish.slack_payload(assessment, run_id=run_dir.name, s3_location=location,
+                                                          run_url=run_url, cost_usd=cost))
+        print("Posted summary to Slack")
     return 0
 
 
@@ -103,7 +139,17 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--only", action="append", help="Review only this proposal id. Repeatable.")
     r.set_defaults(fn=_review)
 
+    pb = sub.add_parser("publish", help="Upload a run to S3 and/or post a summary to Slack (SLACK_WEBHOOK_URL)")
+    pb.add_argument("run_dir", nargs="?")
+    pb.add_argument("--s3", help="s3://bucket/prefix; the run goes under <prefix>/<run id>/")
+    pb.add_argument("--kms-key-id", help="Encrypt with this KMS key (default: SSE-S3 AES256)")
+    pb.add_argument("--slack", action="store_true", help="Post the summary to SLACK_WEBHOOK_URL")
+    pb.add_argument("--failed", metavar="REASON", help="Post a failure notice instead of a run summary")
+    pb.set_defaults(fn=_publish)
+
     args = ap.parse_args(argv)
+    if args.cmd == "publish" and not args.failed and not args.run_dir:
+        ap.error("publish needs run_dir (or --failed)")
     return args.fn(args)
 
 
