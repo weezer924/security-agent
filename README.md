@@ -228,9 +228,3 @@ pytest -q
 AWS calls are stubbed with botocore `Stubber`, GitHub Advisory / NVD with `httpx.MockTransport`, and the agent loop
 with a scripted fake client against the real in-process MCP server. The exposure test covers a typical multi-path
 shape (origin :80, side port :8080, ALB listeners).
-
-## Next steps
-
-- Memory + dedup: compare with the previous run and report only new or changed findings.
-- Approval in Slack: post proposals, apply on an approve button, keep the audit trail.
-- More inventory sources (container images via ECR scan results, ECS task definitions).
